@@ -1,0 +1,19 @@
+{
+  "title": "Explicit 175-Digit Weyl-Heisenberg SIC-POVM Fiducial Vector in Dimension d = 483 with Exact Integer Residual Certificate",
+  "upload_type": "dataset",
+  "description": "First publicly released explicit 175-digit Weyl-Heisenberg SIC-POVM fiducial vector in dimension d = 483 = 22^2 - 1 (unitary stabilizer C_6, aligned to Scott-Grassl orbit 23e via the d -> d(d-2) tower), verified across all 233,288 non-identity displacements in 800-bit flint.acb ball arithmetic (max error 3.17e-177) and exact pure-integer arithmetic (<= 7.34e-176).",
+  "creators": [
+    {
+      "name": "Lyle, Wayde",
+      "affiliation": "Independent (Isle of Man)"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "SIC-POVM",
+    "Zauner conjecture",
+    "Weyl-Heisenberg group",
+    "quantum foundations",
+    "dimension 483"
+  ]
+}
