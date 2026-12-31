@@ -14,43 +14,35 @@ Checks performed:
   6. Norm-preserving 1-coordinate 1e-100 phase-shift negative control.
   7. Full overlap verification of the secondary witness (sic483_second.json).
 """
-import argparse
-import json
-import random
-import re
 import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import os
+import random
 import time
 from pathlib import Path
 
+_VERIF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _VERIF_DIR not in sys.path:
+    sys.path.insert(0, _VERIF_DIR)
+
+import release_guard as rg
 from flint import acb, arb, ctx
 
 ctx.prec = 800  # ~240 decimal digits of precision
 
-DECIMAL_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
-DEFAULT_WITNESSES_DIR = Path(__file__).resolve().parent.parent / "witnesses"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_WITNESSES_DIR = REPO_ROOT / "witnesses"
 
 
-def parse_vector(path):
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    d = data["d"]
-    v_raw = data["v"]
-    assert isinstance(d, int) and d == 483, f"Expected d=483, got {d}"
-    assert isinstance(v_raw, list) and len(v_raw) == d, f"Expected {d} coords, got {len(v_raw)}"
-    psi = []
-    min_sig_digits = 10**9
-    for idx, pair in enumerate(v_raw):
-        assert isinstance(pair, list) and len(pair) == 2, f"Bad entry at {idx}"
-        re_s, im_s = pair
-        assert isinstance(re_s, str) and isinstance(im_s, str)
-        assert DECIMAL_RE.match(re_s), f"Non-decimal real string at {idx}: {re_s[:30]}"
-        assert DECIMAL_RE.match(im_s), f"Non-decimal imag string at {idx}: {im_s[:30]}"
-        for s in (re_s, im_s):
-            if s != "0":
-                mant = s.split("e")[0].split("E")[0].lstrip("-").replace(".", "").lstrip("0")
-                min_sig_digits = min(min_sig_digits, len(mant))
-        psi.append(acb(arb(re_s), arb(im_s)))
-    return d, data.get("k"), psi, min_sig_digits
+def parse_vector(path, *, expected_d=483, bytes_cache=None):
+    d, k, pairs, min_sig_digits = rg.load_witness_json(
+        path, expected_d=expected_d, bytes_cache=bytes_cache
+    )
+    psi = [acb(arb(re_s), arb(im_s)) for re_s, im_s in pairs]
+    return d, k, psi, min_sig_digits
 
 
 def direct_overlap(psi, p, q, omega_pow, tau_pow):
@@ -59,7 +51,15 @@ def direct_overlap(psi, p, q, omega_pow, tau_pow):
     X |j> = |j + 1 mod d>, Z |j> = omega^j |j>.
     Thus (X^p Z^q |psi>)_j = omega^{q*(j-p)} psi_{j-p}.
     """
+    if type(psi) is not list or len(psi) < 3 or len(psi) % 2 != 1:
+        raise ValueError("psi must be an odd-length list of >= 3 entries")
     d = len(psi)
+    rg.require_exact_int(p, "p", lo=0, hi=d - 1)
+    rg.require_exact_int(q, "q", lo=0, hi=d - 1)
+    if type(omega_pow) is not list or len(omega_pow) != d:
+        raise ValueError("omega_pow must be a list of length d")
+    if type(tau_pow) is not list or len(tau_pow) != d:
+        raise ValueError("tau_pow must be a list of length d")
     s = acb(0)
     for j in range(d):
         k = (j - p) % d
@@ -68,6 +68,11 @@ def direct_overlap(psi, p, q, omega_pow, tau_pow):
 
 
 def verify_vector(psi, label="primary", run_brute_force=True):
+    if type(psi) is not list or len(psi) < 3 or len(psi) % 2 != 1:
+        raise ValueError("psi must be an odd-length list of >= 3 entries")
+    rg.require_exact_str(label, "label", non_empty=True)
+    rg.require_exact_bool(run_brute_force, "run_brute_force")
+
     t0 = time.time()
     d = len(psi)
     target = arb(1) / (d + 1)
@@ -75,18 +80,18 @@ def verify_vector(psi, label="primary", run_brute_force=True):
     # 1. Exact unit norm check
     norm_sq = sum(abs(z) ** 2 for z in psi)
     norm_err = abs(norm_sq - 1).abs_upper()
-    assert norm_err.is_finite()
+    if not norm_err.is_finite():
+        raise ValueError("Non-finite norm error")
 
     # Precompute omega^m = exp(2*pi*i*m/d) and tau^m = (-exp(pi*i/d))^m
     omega_pow = [(acb(2 * m) / d).exp_pi_i() for m in range(d)]
     tau_exact = -(acb(1) / d).exp_pi_i()
     inv2 = (d + 1) // 2
-    assert abs(tau_exact - omega_pow[inv2]).abs_upper() < arb("1e-220"), "tau != omega^((d+1)/2)"
+    if not (abs(tau_exact - omega_pow[inv2]).abs_upper() < arb("1e-220")):
+        raise ValueError("tau != omega^((d+1)/2) beyond 1e-220 tolerance")
     tau_pow = [omega_pow[(m * inv2) % d] for m in range(d)]
 
     # 2. Full 233,288 non-identity overlap check via 800-bit FFT
-    # <psi | X^p Z^q | psi> = sum_{k=0}^{d-1} conj(psi_{(k+p)%d}) * psi_k * omega^{q*k}
-    # DFT(a)[b] = sum_{k=0}^{d-1} a_k * omega^{-b*k}, so b = (-q) % d matches.
     max_sq_err = arb(0)
     worst_pq = None
     count_nonid = 0
@@ -102,12 +107,14 @@ def verify_vector(psi, label="primary", run_brute_force=True):
             count_nonid += 1
             sq_mag = abs(row_q[q]) ** 2
             err = abs(sq_mag - target).abs_upper()
-            assert err.is_finite(), f"Non-finite error at {(p, q)}"
+            if not err.is_finite():
+                raise ValueError(f"Non-finite error at {(p, q)}")
             if err > max_sq_err:
                 max_sq_err = err
                 worst_pq = (p, q)
 
-    assert count_nonid == d * d - 1
+    if count_nonid != d * d - 1:
+        raise ValueError(f"Expected {d * d - 1} non-identity pairs, checked {count_nonid}")
 
     # 3. Direct brute-force dot-product verification (no FFT) on 550 pairs
     max_fft_vs_direct = arb(0)
@@ -116,10 +123,22 @@ def verify_vector(psi, label="primary", run_brute_force=True):
     if run_brute_force:
         rng = random.Random(20261229)
         sample_pqs = {
-            (0, 0), worst_pq,
-            (0, 1), (1, 0), (1, 1), (0, d - 1), (d - 1, 0),
-            (21, 0), (0, 21), (21, 21), (23, 0), (0, 23), (23, 23),
-            (0, 418), (418, 0), (253, 92),
+            (0, 0),
+            worst_pq,
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (0, d - 1),
+            (d - 1, 0),
+            (21, 0),
+            (0, 21),
+            (21, 21),
+            (23, 0),
+            (0, 23),
+            (23, 23),
+            (0, 418),
+            (418, 0),
+            (253, 92),
         }
         while len(sample_pqs) < 550:
             sample_pqs.add((rng.randrange(d), rng.randrange(d)))
@@ -127,13 +146,19 @@ def verify_vector(psi, label="primary", run_brute_force=True):
             direct_c = direct_overlap(psi, p, q, omega_pow, tau_pow)
             fft_c = tau_pow[(p * q) % d] * overlaps[p][q]
             diff = abs(direct_c - fft_c).abs_upper()
+            if not diff.is_finite():
+                raise ValueError(f"Non-finite FFT vs direct diff at {(p, q)}")
             if diff > max_fft_vs_direct:
                 max_fft_vs_direct = diff
             if (p, q) != (0, 0):
                 d_err = abs(abs(direct_c) ** 2 - target).abs_upper()
+                if not d_err.is_finite():
+                    raise ValueError(f"Non-finite direct squared error at {(p, q)}")
                 if d_err > max_direct_sq_err:
                     max_direct_sq_err = d_err
             tested_direct += 1
+        if not (max_fft_vs_direct < arb("1e-220")):
+            raise ValueError(f"FFT vs direct mismatch: {max_fft_vs_direct}")
 
     # 4. Zauner unitary U_{F_Z} for F_Z = [[0, -1], [1, -1]]
     sqrt_d = arb(d).sqrt()
@@ -155,17 +180,22 @@ def verify_vector(psi, label="primary", run_brute_force=True):
     if run_brute_force:
         uz_psi_direct = apply_uz_direct(psi)
         uz_fft_vs_direct = max(abs(a - b).abs_upper() for a, b in zip(uz_psi, uz_psi_direct))
-        assert uz_fft_vs_direct < arb("1e-220"), f"U_Z FFT mismatch: {uz_fft_vs_direct}"
+        if not (uz_fft_vs_direct < arb("1e-220")):
+            raise ValueError(f"U_Z FFT mismatch: {uz_fft_vs_direct}")
 
         x_psi = [psi[(j - 1) % d] for j in range(d)]
         lhs1 = apply_uz(x_psi)
         rhs1 = [omega_pow[j] * uz_psi[j] for j in range(d)]
         cliff_x_err = max(abs(a - b).abs_upper() for a, b in zip(lhs1, rhs1))
+        if not (cliff_x_err < arb("1e-220")):
+            raise ValueError(f"Clifford X conjugation error too large: {cliff_x_err}")
 
         z_psi = [omega_pow[j] * psi[j] for j in range(d)]
         lhs2 = apply_uz(z_psi)
         rhs2 = [tau_pow[1] * omega_pow[(-(j + 1)) % d] * uz_psi[(j + 1) % d] for j in range(d)]
         cliff_z_err = max(abs(a - b).abs_upper() for a, b in zip(lhs2, rhs2))
+        if not (cliff_z_err < arb("1e-220")):
+            raise ValueError(f"Clifford Z conjugation error too large: {cliff_z_err}")
     else:
         uz_fft_vs_direct = arb(0)
         cliff_x_err = arb(0)
@@ -177,14 +207,18 @@ def verify_vector(psi, label="primary", run_brute_force=True):
     lam_raw = sum(a.conjugate() * b for a, b in zip(psi, uz_psi))
     zauner_proj_err = max(abs(b - lam_raw * a).abs_upper() for a, b in zip(psi, uz_psi))
     cube_roots = [(acb(2 * r) / 3).exp_pi_i() for r in range(3)]
-    sg_errs = [max(abs(b - root * a).abs_upper() for a, b in zip(psi, uz_sg_psi)) for root in cube_roots]
+    sg_errs = [
+        max(abs(b - root * a).abs_upper() for a, b in zip(psi, uz_sg_psi))
+        for root in cube_roots
+    ]
     best_r = min(range(3), key=lambda r: sg_errs[r])
     zauner_sg_err = sg_errs[best_r]
 
     uz2_sg_psi = [sg_phase * x for x in apply_uz(uz_sg_psi)]
     uz3_psi = [sg_phase * x for x in apply_uz(uz2_sg_psi)]
     uz3_err = max(abs(a - b).abs_upper() for a, b in zip(psi, uz3_psi))
-    assert uz3_err < arb("1e-220"), f"(U_Z^SG)^3 != I on psi: {uz3_err}"
+    if not (uz3_err < arb("1e-220")):
+        raise ValueError(f"(U_Z^SG)^3 != I on psi: {uz3_err}")
 
     elapsed = time.time() - t0
     print(f"=== AUDIT RESULT [{label}] (elapsed {elapsed:.2f}s) ===")
@@ -220,16 +254,30 @@ def analyze_symmetry_group(psi, overlaps, tau_pow):
     and anti-unitary det = -1) by matching centered overlaps c(p, q) = <psi | D_{p,q} | psi>.
     Candidates are screened in float64 and certified in 800-bit acb ball arithmetic.
     """
+    if type(psi) is not list or len(psi) != 483:
+        raise ValueError("analyze_symmetry_group requires a length-483 vector")
     d = len(psi)
-    c_float = [[complex(tau_pow[(p * q) % d] * overlaps[p][q]) for q in range(d)] for p in range(d)]
+    if type(overlaps) is not list or len(overlaps) != d:
+        raise ValueError("overlaps must be a d x d grid")
+    if type(tau_pow) is not list or len(tau_pow) != d:
+        raise ValueError("tau_pow must be a length-d list")
+
+    c_float = [
+        [complex(tau_pow[(p * q) % d] * overlaps[p][q]) for q in range(d)]
+        for p in range(d)
+    ]
 
     t10 = c_float[1][0]
     t01 = c_float[0][1]
 
     cands_10_u = [(p, q) for p in range(d) for q in range(d) if abs(c_float[p][q] - t10) < 1e-10]
     cands_01_u = [(p, q) for p in range(d) for q in range(d) if abs(c_float[p][q] - t01) < 1e-10]
-    cands_10_a = [(p, q) for p in range(d) for q in range(d) if abs(c_float[p][q] - t10.conjugate()) < 1e-10]
-    cands_01_a = [(p, q) for p in range(d) for q in range(d) if abs(c_float[p][q] - t01.conjugate()) < 1e-10]
+    cands_10_a = [
+        (p, q) for p in range(d) for q in range(d) if abs(c_float[p][q] - t10.conjugate()) < 1e-10
+    ]
+    cands_01_a = [
+        (p, q) for p in range(d) for q in range(d) if abs(c_float[p][q] - t01.conjugate()) < 1e-10
+    ]
 
     print(f"\n=== SYMMETRY GROUP ANALYSIS (d={d} = 3 * 7 * 23) ===")
     print(f"  Candidate images of (1,0) unitary: {len(cands_10_u)}, anti-unitary: {len(cands_10_a)}")
@@ -267,7 +315,13 @@ def analyze_symmetry_group(psi, overlaps, tau_pow):
             ok = True
             for p in range(0, d, 7):
                 for q in range(0, d, 7):
-                    if abs(c_float[(a * p + b * q) % d][(c * p + e * q) % d] - c_float[p][q].conjugate()) > 1e-10:
+                    if (
+                        abs(
+                            c_float[(a * p + b * q) % d][(c * p + e * q) % d]
+                            - c_float[p][q].conjugate()
+                        )
+                        > 1e-10
+                    ):
                         ok = False
                         break
                 if not ok:
@@ -275,7 +329,13 @@ def analyze_symmetry_group(psi, overlaps, tau_pow):
             if ok:
                 for p in range(d):
                     for q in range(d):
-                        if abs(c_float[(a * p + b * q) % d][(c * p + e * q) % d] - c_float[p][q].conjugate()) > 1e-10:
+                        if (
+                            abs(
+                                c_float[(a * p + b * q) % d][(c * p + e * q) % d]
+                                - c_float[p][q].conjugate()
+                            )
+                            > 1e-10
+                        ):
                             ok = False
                             break
                     if not ok:
@@ -316,6 +376,8 @@ def analyze_symmetry_group(psi, overlaps, tau_pow):
                 err = abs(c1 - c2).abs_upper()
                 if err > max_e:
                     max_e = err
+        if not (max_e.is_finite() and max_e < arb("1e-150")):
+            raise ValueError(f"Unitary symmetry {mat} failed 800-bit certification: {max_e}")
         print(
             f"    UNITARY G={mat}, tr={tr} (mod3={tr % 3}, mod7={tr % 7}, mod23={tr % 23}), "
             f"order={ord_m}, certified_max_err={max_e.str(8, radius=False)}"
@@ -335,12 +397,16 @@ def analyze_symmetry_group(psi, overlaps, tau_pow):
                 err = abs(c1 - c2).abs_upper()
                 if err > max_e:
                     max_e = err
+        if not (max_e.is_finite() and max_e < arb("1e-150")):
+            raise ValueError(f"Anti-unitary symmetry {mat} failed 800-bit certification: {max_e}")
         print(
             f"    ANTI-U  G={mat}, tr={tr} (mod3={tr % 3}, mod7={tr % 7}, mod23={tr % 23}), "
             f"order={ord_m}, certified_max_err={max_e.str(8, radius=False)}"
         )
 
     parity_err = max(abs(psi[(461 * j) % d] - psi[j]).abs_upper() for j in range(d))
+    if not parity_err.is_finite():
+        raise ValueError("Non-finite parity error")
     print(f"  Direct vector parity v[461*j % 483] == v[j] max err: {parity_err.str(12, radius=False)}")
 
     for mat in unitary_syms:
@@ -355,6 +421,8 @@ def negative_control_phase_1e100(psi):
     Negative control: perturb coordinate 0 by a norm-preserving phase rotation
     exp(i * 1e-100) and verify that the checker cleanly rejects it.
     """
+    if type(psi) is not list or len(psi) < 3:
+        raise ValueError("psi must be a list of >= 3 entries")
     print("\n=== NEGATIVE CONTROL: 1-coordinate norm-preserving phase perturbation by 1e-100 ===")
     eps = arb("1e-100")
     rot = acb(0, eps).exp()
@@ -365,8 +433,27 @@ def negative_control_phase_1e100(psi):
     print(f"  Negative control norm_err    = {res['norm_err'].str(12, radius=False)} (norm preserved)")
     print(f"  Negative control max_sq_err  = {res['max_sq_err'].str(12, radius=False)} (expected >> 1e-174)")
     print(f"  Negative control REJECTED?   : {not passed}")
-    assert not passed, "CRITICAL BUG: negative control was not rejected"
-    assert res["norm_err"] < arb("1e-174"), "Negative control did not preserve unit norm"
+    if passed:
+        raise ValueError("Negative control was not rejected")
+    if not (res["norm_err"] < arb("1e-174")):
+        raise ValueError("Negative control did not preserve unit norm")
+
+
+def run_selftest():
+    rg.run_selftest()
+    try:
+        verify_vector([], label="bad")
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("Selftest failed: empty psi accepted")
+    try:
+        verify_vector([acb(1), acb(0), acb(0)], label="x", run_brute_force=1)
+    except TypeError:
+        pass
+    else:
+        raise RuntimeError("Selftest failed: non-bool run_brute_force accepted")
+    print("PASS clean_audit selftest")
 
 
 def main():
@@ -376,14 +463,14 @@ def main():
     parser.add_argument(
         "primary",
         nargs="?",
-        type=Path,
-        default=DEFAULT_WITNESSES_DIR / "sic483.json",
+        type=str,
+        default=str(DEFAULT_WITNESSES_DIR / "sic483.json"),
         help="Path to primary fiducial JSON (default: witnesses/sic483.json)",
     )
     parser.add_argument(
         "--second",
-        type=Path,
-        default=DEFAULT_WITNESSES_DIR / "sic483_second.json",
+        type=str,
+        default=str(DEFAULT_WITNESSES_DIR / "sic483_second.json"),
         help="Path to secondary fiducial JSON (default: witnesses/sic483_second.json)",
     )
     parser.add_argument(
@@ -391,22 +478,42 @@ def main():
         action="store_true",
         help="Skip verifying the secondary witness.",
     )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="Run runtime validation and path-safety self-tests.",
+    )
     args = parser.parse_args()
+    if args.selftest:
+        run_selftest()
+        return
 
-    d, k, psi, min_sig = parse_vector(args.primary)
-    print(f"Loaded {args.primary.name}: d={d}, k={k}, min significant digits (nonzero)={min_sig}")
-    res = verify_vector(psi, label=args.primary.name, run_brute_force=True)
-    assert res["norm_err"] < arb("1e-174"), "Primary norm error >= 1e-174"
-    assert res["max_sq_err"] < arb("1e-174"), "Primary max WH sq error >= 1e-174"
+    bytes_cache = rg.verify_release_integrity(REPO_ROOT)
+
+    primary_resolved = rg.resolve_safe_posix_path(args.primary, allow_nonexistent_leaf=False)
+    d, k, psi, min_sig = parse_vector(primary_resolved, expected_d=483, bytes_cache=bytes_cache)
+    primary_name = os.path.basename(primary_resolved)
+    print(f"Loaded {primary_name}: d={d}, k={k}, min significant digits (nonzero)={min_sig}")
+    res = verify_vector(psi, label=primary_name, run_brute_force=True)
+    if not (res["norm_err"] < arb("1e-174")):
+        raise ValueError("Primary norm error >= 1e-174")
+    if not (res["max_sq_err"] < arb("1e-174")):
+        raise ValueError("Primary max WH sq error >= 1e-174")
     analyze_symmetry_group(psi, res["overlaps"], res["tau_pow"])
     negative_control_phase_1e100(psi)
 
-    if not args.skip_second and args.second.exists():
-        d2, k2, psi2, min_sig2 = parse_vector(args.second)
-        print(f"\nLoaded {args.second.name}: d={d2}, k={k2}, min significant digits (nonzero)={min_sig2}")
-        res2 = verify_vector(psi2, label=args.second.name, run_brute_force=False)
-        assert res2["norm_err"] < arb("1e-174"), "Secondary norm error >= 1e-174"
-        assert res2["max_sq_err"] < arb("1e-174"), "Secondary max WH sq error >= 1e-174"
+    if not args.skip_second:
+        second_resolved = rg.resolve_safe_posix_path(args.second, allow_nonexistent_leaf=False)
+        d2, k2, psi2, min_sig2 = parse_vector(
+            second_resolved, expected_d=483, bytes_cache=bytes_cache
+        )
+        second_name = os.path.basename(second_resolved)
+        print(f"\nLoaded {second_name}: d={d2}, k={k2}, min significant digits (nonzero)={min_sig2}")
+        res2 = verify_vector(psi2, label=second_name, run_brute_force=False)
+        if not (res2["norm_err"] < arb("1e-174")):
+            raise ValueError("Secondary norm error >= 1e-174")
+        if not (res2["max_sq_err"] < arb("1e-174")):
+            raise ValueError("Secondary max WH sq error >= 1e-174")
 
     print("\nALL INDEPENDENT 800-BIT VERIFICATION CHECKS PASSED.")
 
